@@ -233,7 +233,16 @@ class Tool:
                 validated = self.params_model.model_validate(args)
             except ValidationError as exc:
                 return ToolResult(ok=False, error=str(exc))
-            kwargs = {**validated.model_dump(), **extra_kwargs}
+            # 用 getattr 按字段取值，保留嵌套 BaseModel / list[BaseModel] 的实例类型。
+            # model_dump() 会递归拍扁成 dict，导致工具函数收到 dict 而非模型对象。
+            kwargs: dict[str, Any] = {}
+            for field_name, field_info in type(validated).model_fields.items():
+                if field_info.exclude:
+                    continue
+                kwargs[field_name] = getattr(validated, field_name)
+            if validated.model_extra:
+                kwargs.update(validated.model_extra)
+            kwargs.update(extra_kwargs)
 
             def func_call() -> Any:
                 return self.func(**kwargs)

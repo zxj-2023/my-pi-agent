@@ -39,6 +39,68 @@ async def test_tool_async_and_sync_functions():
     assert res2.data == 20
 
 
+# ---------- 执行期：嵌套模型参数 ----------
+
+
+@pytest.mark.anyio
+async def test_tool_nested_model_argument_preserves_instance():
+    """嵌套 BaseModel 参数必须按模型实例传入，不能被 model_dump 拍扁成 dict。"""
+
+    class EditOp(BaseModel):
+        path: str
+        old_text: str
+        new_text: str
+
+    class PatchSpec(BaseModel):
+        edits: list[EditOp]
+        dry_run: bool = False
+
+    @tool
+    def apply_patch(spec: PatchSpec) -> str:
+        assert isinstance(spec, PatchSpec), type(spec)
+        assert all(isinstance(e, EditOp) for e in spec.edits)
+        return f"{len(spec.edits)} edits"
+
+    result = await apply_patch.execute(
+        {
+            "spec": {
+                "edits": [
+                    {"path": "a.py", "old_text": "x = 1", "new_text": "x = 2"},
+                    {"path": "b.py", "old_text": "y = 1", "new_text": "y = 2"},
+                ]
+            }
+        }
+    )
+    assert result.ok is True
+    assert result.data == "2 edits"
+
+
+@pytest.mark.anyio
+async def test_tool_list_of_models_preserves_instances():
+    """list[BaseModel] 参数同样必须保留模型实例。"""
+
+    class EditOp(BaseModel):
+        path: str
+        old_text: str
+        new_text: str
+
+    @tool
+    def apply_edits(edits: list[EditOp]) -> str:
+        assert all(isinstance(e, EditOp) for e in edits)
+        return f"{len(edits)} edits"
+
+    result = await apply_edits.execute(
+        {
+            "edits": [
+                {"path": "a.py", "old_text": "x = 1", "new_text": "x = 2"},
+                {"path": "b.py", "old_text": "y = 1", "new_text": "y = 2"},
+            ]
+        }
+    )
+    assert result.ok is True
+    assert result.data == "2 edits"
+
+
 # ---------- 装饰期：schema 生成（规格 §7 #1–#8） ----------
 
 
