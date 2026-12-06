@@ -19,8 +19,11 @@ from .entries import (
     MessageEntry,
     ModelChangeEntry,
     SessionEntry,
+    SessionHeaderEntry,
+    SessionInfoEntry,
     ThinkingLevelChangeEntry,
 )
+from .jsonl import _COMPACTION_FLOOR, _SNAPSHOT_SIZE, _journal_layout
 from .tree import path_to_entry
 
 
@@ -58,6 +61,26 @@ def _apply_compaction(
     return new_items
 
 
+def _active_leaf(entries: Sequence[SessionEntry]) -> str | None:
+    header = entries[0]
+    if isinstance(header, (SessionHeaderEntry, SessionInfoEntry)):
+        records = entries[1:]
+        snapshot_size, replay_from = _journal_layout(header, records)
+        meta = header.metadata if isinstance(header, SessionInfoEntry) else {}
+        if _SNAPSHOT_SIZE in meta or "current_id" in meta or snapshot_size != replay_from:
+            for entry in reversed(records[replay_from:]):
+                if isinstance(entry, LeafEntry):
+                    return entry.leaf_id
+                if not (isinstance(entry, CompactionEntry) and _COMPACTION_FLOOR in entry.metadata):
+                    return entry.id
+            return meta.get("current_id", records[snapshot_size - 1].id if snapshot_size else None)
+
+    for entry in reversed(entries):
+        if isinstance(entry, LeafEntry):
+            return entry.leaf_id
+    return entries[-1].id
+
+
 @dataclass(frozen=True, slots=True)
 class SessionState:
     """不可变运行时会话状态快照。
@@ -82,18 +105,9 @@ class SessionState:
         if not entries:
             return cls()
 
-        # 确定目标叶节点 ID
-        if leaf_id is not None:
-            target_leaf_id = leaf_id
-        else:
-            # 若存在 LeafEntry 指针，取最后一条 LeafEntry 指定的叶节点
-            target_leaf_id = None
-            for entry in reversed(entries):
-                if isinstance(entry, LeafEntry):
-                    target_leaf_id = entry.leaf_id
-                    break
-            if target_leaf_id is None:
-                target_leaf_id = entries[-1].id
+        target_leaf_id = leaf_id if leaf_id is not None else _active_leaf(entries)
+        if target_leaf_id is None:
+            return cls()
 
         # 提取从根至目标叶节点的有序单链路径
         path = path_to_entry(entries, target_leaf_id)

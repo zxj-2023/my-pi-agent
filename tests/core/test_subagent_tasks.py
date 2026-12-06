@@ -169,11 +169,12 @@ async def test_make_task_tool_bridge_error(tmp_path: Path):
 
 
 @pytest.mark.anyio
-async def test_subagent_session_persists(tmp_path: Path):
-    """委派后子代理独立 session 存入 subagents/，且父 session 不受污染。"""
+@pytest.mark.parametrize("persistence_enabled", [True, False])
+async def test_subagent_session_persists(tmp_path: Path, persistence_enabled: bool):
+    """子代理使用与父会话相同的持久化设置，并保持对话独立。"""
     _write_agent(tmp_path, "code-reviewer", description="d", content="You are a reviewer.")
     manager = SubagentManager([tmp_path])
-    parent_session = Session(path=tmp_path / "parent.jsonl")
+    parent_session = Session(path=tmp_path / "parent.jsonl", persistence_enabled=persistence_enabled)
     llm = FakeLLM(
         [
             _response(tool_calls=[_task_call("review", "code-reviewer")]),
@@ -185,6 +186,10 @@ async def test_subagent_session_persists(tmp_path: Path):
     agent.registry.register(make_task_tool(manager, agent))
     await agent.run("delegate")
     subagents_dir = tmp_path / "subagents"
+    if not persistence_enabled:
+        assert not subagents_dir.exists()
+        assert not parent_session.path.exists()
+        return
     assert subagents_dir.is_dir()
     files = list(subagents_dir.glob("agent-*.jsonl"))
     assert len(files) == 1

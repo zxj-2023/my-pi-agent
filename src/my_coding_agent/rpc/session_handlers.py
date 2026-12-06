@@ -93,6 +93,8 @@ class SessionRpcMixin:
             )
 
         new_session = Session.load(target_file)
+        if self.agent is not None:
+            new_session.persistence_enabled = self.agent.session.persistence_enabled
         mode = getattr(self.settings, "default_permission_mode", None)
         gate = self.agent.permission_gate if self.agent else (PermissionGate(mode=mode) if mode else None)
         llm = self.agent.llm if self.agent else self.llm
@@ -237,7 +239,9 @@ class SessionRpcMixin:
         session_id = uuid7_str()
         session_file = session_dir / f"{session_id}.jsonl"
 
-        new_session = Session(path=session_file, cwd=str(workspace_path))
+        new_session = Session(
+            path=session_file, cwd=str(workspace_path), persistence_enabled=self.agent.session.persistence_enabled
+        )
         new_session.id = session_id
         mode = getattr(self.settings, "default_permission_mode", None)
         gate = self.agent.permission_gate or (PermissionGate(mode=mode) if mode else None)

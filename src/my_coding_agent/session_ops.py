@@ -472,6 +472,9 @@ def build_tree_nodes(session: Session) -> tuple[list[dict[str, Any]], str | None
 def _copy_entries_to_session(entries: list[Any], target_session: Session) -> None:
     """深度复制历史条目到目标会话树中。"""
     for entry in entries:
+        if isinstance(entry, LeafEntry):
+            # 已按源会话的活动路径选好条目，源指针无需复制。
+            continue
         if isinstance(entry, MessageEntry):
             target_session.add_message(entry.role, entry.content, **(entry.metadata or {}))
         elif isinstance(entry, CompactionEntry):
@@ -508,7 +511,9 @@ def _create_derived_session(
     new_session_id = uuid7_str()
     new_session_file = session_dir / f"{new_session_id}.jsonl"
 
-    new_session = Session(path=new_session_file, cwd=str(workspace_path))
+    new_session = Session(
+        path=new_session_file, cwd=str(workspace_path), persistence_enabled=parent_session.persistence_enabled
+    )
     new_session.id = new_session_id
     new_session.metadata["parent_session_id"] = parent_session.id
     new_session.metadata["parent_session_path"] = str(parent_session.path) if parent_session.path else ""
@@ -520,7 +525,8 @@ def _create_derived_session(
         new_session.metadata.update(extra_metadata)
 
     _copy_entries_to_session(entries, new_session)
-    new_session.save()
+    if not new_session.tree.entries:
+        new_session.save()
     return new_session, new_session_file
 
 
@@ -672,14 +678,11 @@ async def branch_session_tree(
                     "lca": lca,
                 },
             )
-            session.tree.entries[summary_entry.id] = summary_entry
-            session.tree.current_id = summary_entry.id
-            session.save()
+            session.append_entry(summary_entry, attach_to_current=False)
             new_leaf_id = summary_entry.id
 
     if not (summarize and branch_summary_text):
-        session.tree.current_id = new_leaf_id
-        session.save()
+        session.rewind(new_leaf_id)
 
     system = system_messages or []
     restored = system + session.get_full_history_messages()

@@ -116,7 +116,7 @@ class LeafEntry(BaseSessionEntry):
     """指向当前分支活动叶节点的指针（分支切换仅需追加一条 LeafEntry，零文件重写）。"""
 
     type: Literal["leaf"] = "leaf"
-    leaf_id: str
+    leaf_id: str | None
 
 
 class CustomEntry(BaseSessionEntry):

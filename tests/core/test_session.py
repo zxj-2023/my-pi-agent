@@ -1,11 +1,13 @@
 # pyright: reportArgumentType=false, reportOptionalSubscript=false, reportAttributeAccessIssue=false
 """Session 门面与持久化机制测试（原子写入、崩溃自愈、分叉、指针回退与压缩守卫）。"""
 
+import json
+
 import pytest
 from my_agent_llm import Message
 
 from my_agent_core.agent import Agent
-from my_agent_core.session import Session
+from my_agent_core.session import Session, SessionJsonlError, SessionState
 from tests.core.conftest import (  # pyright: ignore[reportMissingImports]
     FakeLLM,
     multiply,
@@ -25,6 +27,77 @@ def test_save_load_round_trip(tmp_path):
     assert loaded.tree.root_id == session.tree.root_id
     assert loaded.tree.current_id == session.tree.current_id
     assert [e.content for e in loaded.tree.get_current_path()] == ["q1", "a1"]
+
+
+def test_append_and_rewind_preserve_log_prefix_and_restore_active_branch(tmp_path):
+    session = Session(path=tmp_path / "log.jsonl")
+    root = session.add_message("user", "q1")
+    first_prefix = session.path.read_bytes()
+    original_file = session.path.stat().st_ino
+    abandoned = session.add_message("assistant", "old answer")
+    before_rewind = session.path.read_bytes()
+
+    session.rewind(root.id)
+
+    after_rewind = session.path.read_bytes()
+    assert before_rewind.startswith(first_prefix)
+    assert after_rewind.startswith(before_rewind)
+    assert len(after_rewind.splitlines()) == len(before_rewind.splitlines()) + 1
+    assert session.path.stat().st_ino == original_file
+    restored = Session.load(session.path)
+    assert restored.tree.current_id == root.id
+    assert set(restored.tree.entries) == {root.id, abandoned.id}
+    new_entry = restored.add_message("assistant", "new answer")
+    assert new_entry.parent_id == root.id
+    assert [m.content for m in Session.load(session.path).get_current_path_messages()] == ["q1", "new answer"]
+
+
+def test_legacy_snapshot_can_continue_without_rewriting_history(tmp_path):
+    path = tmp_path / "legacy.jsonl"
+    records = [
+        {"type": "session_info", "id": "legacy", "metadata": {"current_id": "q1", "root_id": "q1"}},
+        {"type": "message", "id": "q1", "message": {"role": "user", "content": "question"}},
+        {"type": "message", "id": "a1", "parentId": "q1", "message": {"role": "assistant", "content": "old"}},
+    ]
+    legacy_bytes = "".join(json.dumps(record) + "\n" for record in records).encode()
+    path.write_bytes(legacy_bytes)
+
+    session = Session.load(path)
+    assert session.tree.current_id == "q1"
+    new_entry = session.add_message("assistant", "new")
+
+    assert path.read_bytes().startswith(legacy_bytes)
+    restored = Session.load(path)
+    assert restored.tree.current_id == new_entry.id
+    assert set(restored.tree.entries) == {"q1", "a1", new_entry.id}
+    assert [m.content for m in restored.get_current_path_messages()] == ["question", "new"]
+
+
+def test_stale_session_write_preserves_committed_history(tmp_path):
+    session = Session(path=tmp_path / "log.jsonl")
+    session.add_message("user", "question")
+    stale = Session.load(session.path)
+    session.add_message("assistant", "committed")
+
+    with pytest.raises(SessionJsonlError, match="reload"):
+        stale.add_message("assistant", "stale")
+
+    assert [m.content for m in stale.get_current_path_messages()] == ["question"]
+    assert [m.content for m in Session.load(session.path).get_current_path_messages()] == ["question", "committed"]
+
+
+@pytest.mark.anyio
+async def test_storage_projection_tracks_messages_appended_after_rewind(tmp_path):
+    session = Session(path=tmp_path / "log.jsonl")
+    root = session.add_message("user", "question")
+    session.add_message("assistant", "old")
+    session.rewind(root.id)
+    answer = session.add_message("assistant", "new")
+
+    state = SessionState.from_entries(await session.storage.read_all())
+
+    assert state.active_leaf_id == answer.id
+    assert [m.content for m in state.messages] == ["question", "new"]
 
 
 def test_messages_round_trip_with_metadata(tmp_path):
@@ -52,7 +125,7 @@ def test_atomic_write_tmp_remnant_does_not_break(tmp_path):
 
 
 def test_atomic_write_failure_keeps_snapshot(tmp_path, monkeypatch):
-    """写中断（os.replace 抛错）→ 上次快照不被破坏（#6）。"""
+    """显式重置失败时保留内存树与已提交的快照。"""
     session = Session(path=tmp_path / "s.jsonl")
     session.add_message("user", "q1")
     snapshot = session.path.read_text(encoding="utf-8")
@@ -60,14 +133,31 @@ def test_atomic_write_failure_keeps_snapshot(tmp_path, monkeypatch):
     def boom(_src, _dst):
         raise OSError("disk full")
 
-    monkeypatch.setattr("my_agent_core.session.session.os.replace", boom)
-    try:
-        session.add_message("user", "q2")
-    except OSError:
-        pass
-    else:
-        raise AssertionError("expected OSError")
-    assert session.path.read_text(encoding="utf-8") == snapshot  # 快照未变
+    monkeypatch.setattr("my_agent_core.session.storage.os.replace", boom)
+    with pytest.raises(OSError, match="disk full"):
+        session.reset()
+    assert session.path.read_text(encoding="utf-8") == snapshot
+    assert [m.content for m in session.get_current_path_messages()] == ["q1"]
+
+
+def test_failed_append_leaves_committed_history_available_for_retry(tmp_path, monkeypatch):
+    session = Session(path=tmp_path / "log.jsonl")
+    session.add_message("user", "question")
+    prefix = session.path.read_bytes()
+
+    def boom(_fd):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("my_agent_core.session.storage.os.fsync", boom)
+        with pytest.raises(SessionJsonlError, match="disk full"):
+            session.add_message("assistant", "failed")
+
+    assert session.path.read_bytes() == prefix
+    assert [m.content for m in session.get_current_path_messages()] == ["question"]
+    restored = Session.load(session.path)
+    restored.add_message("assistant", "retry")
+    assert [m.content for m in Session.load(session.path).get_current_path_messages()] == ["question", "retry"]
 
 
 def test_load_tolerates_torn_last_line(tmp_path):
@@ -79,6 +169,31 @@ def test_load_tolerates_torn_last_line(tmp_path):
         f.write('{"id":"zz","parent_id"')  # 撕裂尾行
     loaded = Session.load(session.path)
     assert [e.content for e in loaded.tree.get_current_path()] == ["q1", "a1"]
+
+
+def test_append_after_torn_utf8_preserves_committed_records(tmp_path):
+    session = Session(path=tmp_path / "log.jsonl")
+    session.add_message("user", "question")
+    prefix = session.path.read_bytes()
+    inode = session.path.stat().st_ino
+    with session.path.open("ab") as file:
+        file.write(b'{"message":"\xe4\xb8')
+
+    restored = Session.load(session.path)
+    restored.add_message("assistant", "answer")
+
+    assert session.path.stat().st_ino == inode
+    assert session.path.read_bytes().startswith(prefix)
+    assert [m.content for m in Session.load(session.path).get_current_path_messages()] == ["question", "answer"]
+
+
+def test_incomplete_leaf_record_does_not_clear_active_branch(tmp_path):
+    session = Session(path=tmp_path / "log.jsonl")
+    root = session.add_message("user", "question")
+    with session.path.open("ab") as file:
+        file.write(b'{"type":"leaf","id":"incomplete"}\n')
+
+    assert Session.load(session.path).tree.current_id == root.id
 
 
 def _agent(*args, **kwargs) -> Agent:
