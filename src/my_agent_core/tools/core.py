@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, get_type_hints, overload
 
-from pydantic import BaseModel, ConfigDict, ValidationError, create_model
+from pydantic import BaseModel, ConfigDict, RootModel, ValidationError, create_model
 
 
 DEFAULT_TOOL_MAX_BYTES = 50 * 1024  # 51,200 bytes (50KB)
@@ -87,6 +87,40 @@ class ToolResult:
 
 
 _FRAMEWORK_RESERVED_PARAMS: frozenset[str] = frozenset({"on_update", "signal", "tool_call_id"})
+
+
+def _validated_model_kwargs(model: BaseModel) -> dict[str, Any]:
+    """按顶层字段规则组装工具参数，保留校验后的 Python 对象。"""
+    if isinstance(model, RootModel):
+        return {**model.root}
+
+    model_type = type(model)
+    by_alias = model_type.model_config.get("serialize_by_alias", False)
+    # 直接读取已存储的字段，避免同名属性遮蔽，也允许校验后删除字段。
+    values = vars(model)
+    kwargs: dict[str, Any] = {}
+    for name, info in model_type.model_fields.items():
+        if info.exclude or name not in values:
+            continue
+        value = values[name]
+        exclude_if = getattr(info, "exclude_if", None)
+        if exclude_if is not None and exclude_if(value):
+            continue
+        alias = info.serialization_alias
+        kwargs[alias if by_alias and alias is not None else name] = value
+
+    kwargs.update(model.__pydantic_extra__ or {})
+    computed_fields = model_type.model_computed_fields
+    if isinstance(computed_fields, property):  # 早期 Pydantic v2 通过实例公开此属性。
+        computed_fields = model.model_computed_fields
+    for name, computed_info in computed_fields.items():
+        value = getattr(model, name)
+        exclude_if = getattr(computed_info, "exclude_if", None)
+        if exclude_if is not None and exclude_if(value):
+            continue
+        alias = computed_info.alias
+        kwargs[alias if by_alias and alias is not None else name] = value
+    return kwargs
 
 
 class Tool:
@@ -228,31 +262,26 @@ class Tool:
         if self._accepts_tool_call_id and tool_call_id is not None:
             extra_kwargs["tool_call_id"] = tool_call_id
 
-        if self.params_model is not None:
-            try:
-                validated = self.params_model.model_validate(args)
-            except ValidationError as exc:
-                return ToolResult(ok=False, error=str(exc))
-            kwargs = {**validated.model_dump(), **extra_kwargs}
-
-            def func_call() -> Any:
-                return self.func(**kwargs)
-
-            async def async_func_call() -> Any:
-                return await self.func(**kwargs)
-        else:
-
-            def func_call() -> Any:
-                if extra_kwargs:
-                    return self.func(args, **extra_kwargs)
-                return self.func(args)
-
-            async def async_func_call() -> Any:
-                if extra_kwargs:
-                    return await self.func(args, **extra_kwargs)
-                return await self.func(args)
-
         try:
+            call_args: tuple[dict[str, Any], ...]
+            if self.params_model is None:
+                call_args = (args,)
+                kwargs = extra_kwargs
+            else:
+                try:
+                    validated = self.params_model.model_validate(args)
+                except ValidationError as exc:
+                    return ToolResult(ok=False, error=str(exc))
+                call_args = ()
+                kwargs = _validated_model_kwargs(validated)
+                kwargs.update(extra_kwargs)
+
+            def func_call() -> Any:
+                return self.func(*call_args, **kwargs)
+
+            async def async_func_call() -> Any:
+                return await self.func(*call_args, **kwargs)
+
             if self.is_async:
                 if self.timeout is not None and self.timeout > 0:
                     result = await asyncio.wait_for(async_func_call(), timeout=self.timeout)
