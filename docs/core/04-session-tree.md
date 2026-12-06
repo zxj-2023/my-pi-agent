@@ -5,8 +5,8 @@
   - `entries.py`：9 种强类型判别多态实体（`SessionEntry` Discriminated Union）
   - `tree.py`：纯内存 DAG 算法（死锁环路检测、路径回溯、LCA 最近公共祖先）
   - `memory.py`：`SessionState` 不可变事件溯源状态折叠投影（`from_entries`）
-  - `storage.py`：纯异步只追加 `SessionStorage` 协议与 `InMemorySessionStorage` 驱动
-  - `jsonl.py`：`JsonlSessionStorage` 追加驱动、跨进程文件锁与 `.tmp` 碎片自愈
+  - `storage.py`：`SessionStorage` 协议、内存驱动，以及带跨进程文件锁的 `JsonlSessionStorage`
+  - `jsonl.py`：条目编解码与快照、追加记录的边界识别
   - `session.py`：高级 `Session` 与 `SessionTree` 树状分支会话门面
   - `store.py`：工作区天然物理隔离的会话仓库管理器 `SessionStore`
 - **主要实现**：`session/` 子包
@@ -111,7 +111,7 @@ class SessionState:
 
 ---
 
-## 五、纯异步只追加存储驱动 (`session/storage.py` & `jsonl.py`)
+## 五、只追加存储驱动 (`session/storage.py` & `jsonl.py`)
 
 ### 1. `SessionStorage` 抽象契约
 
@@ -127,10 +127,10 @@ class SessionStorage(Protocol):
 
 ### 2. 崩溃安全原子性与跨进程锁守护
 
-- **只追加写入（Append-Only）**：新节点直接使用 `a+` 追加写入文件末尾，写操作复杂度恒定为 $O(1)$，消除重写全量历史的写放大；
-- **跨进程文件锁（`.{name}.lock`）**：在执行追加前，通过跨进程文件锁排队写入（Windows 平台使用 `msvcrt.locking`，POSIX 平台使用 `fcntl.flock`），彻底杜绝多进程并发写入冲突；
-- **临时碎片自愈（Self-Healing）**：初始化时自动扫描并清理可能因系统掉电残留的未完成 `.tmp` 临时文件；
-- **遗留格式向后平滑迁移**：自动检测旧版第 0 行文件头字典，将其平滑迁移为合法的 `SessionInfoEntry`。
+- 日常消息、元数据变更、压缩缓存和分支切换都经由 `JsonlSessionStorage` 写入新的记录。分支切换追加 `LeafEntry`，已有分支继续保留。显式 `save()` 和 `reset()` 使用原子快照替换。
+- 同步会话门面与异步存储 API 共用跨进程文件锁。已打开的 `Session` 在写入前校验磁盘版本，检测到其他写入后要求重新加载会话。
+- 读取时保留已提交的记录并容忍损坏尾行。下次追加时在锁内截去损坏尾行，再写入并刷盘。
+- 旧快照按首行元数据恢复活动分支。首次追加时写入迁移标记，保留此前的文件内容。
 
 ---
 

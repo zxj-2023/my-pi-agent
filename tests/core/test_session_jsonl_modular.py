@@ -13,13 +13,17 @@ Tests:
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import json
 import multiprocessing as mp
+import os
 from pathlib import Path
 
 import pytest
 from my_agent_llm.models import Message
 
+from my_agent_core.session import storage as storage_module
 from my_agent_core.session.entries import (
     BranchSummaryEntry,
     CompactionEntry,
@@ -288,6 +292,98 @@ async def test_jsonl_storage_non_existent_file_returns_empty(tmp_path: Path) -> 
     assert entries == []
 
 
+def test_append_rolls_back_if_post_sync_stat_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "append.jsonl"
+    storage = JsonlSessionStorage(path)
+    position = storage.append_sync([SessionInfoEntry(id="committed")])
+    original = path.read_bytes()
+
+    def fail_stat(_fd: int) -> os.stat_result:
+        raise OSError(errno.EIO, "cannot stat appended log")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", fail_stat)
+        with pytest.raises(SessionJsonlError, match="cannot stat appended log"):
+            storage.append_sync([SessionInfoEntry(id="failed")], position=position)
+
+    assert path.read_bytes() == original
+    assert [entry.id for entry in storage.read_snapshot()[0]] == ["committed"]
+
+
+def test_snapshot_remains_in_place_if_temp_stat_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "snapshot.jsonl"
+    storage = JsonlSessionStorage(path)
+    position = storage.append_sync([SessionInfoEntry(id="committed")])
+    original = path.read_bytes()
+
+    stat_path = Path.stat
+
+    def fail_temp_stat(file: Path, **kwargs) -> os.stat_result:
+        if file.suffix == ".tmp":
+            raise OSError(errno.EIO, "cannot stat snapshot")
+        return stat_path(file, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", fail_temp_stat)
+        with pytest.raises(OSError, match="cannot stat snapshot"):
+            storage.replace_snapshot([SessionInfoEntry(id="failed")], position=position, assets_dir=tmp_path)
+
+    assert path.read_bytes() == original
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("lock_errno", [errno.EACCES, errno.EPERM, errno.EROFS])
+def test_read_without_writable_sidecar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock_errno: int) -> None:
+    path = tmp_path / "archive.jsonl"
+    lock_path = tmp_path / ".archive.jsonl.lock"
+    remnant = tmp_path / ".archive.jsonl.ab12.tmp"
+    original = entry_to_json_line(SessionInfoEntry(id="archived")) + "\n"
+    path.write_text(original, encoding="utf-8")
+    remnant.touch()
+    open_file = os.open
+
+    def deny_lock(file, flags, mode=0o777, **kwargs):
+        if file == lock_path:
+            raise OSError(lock_errno, "sidecar unavailable")
+        return open_file(file, flags, mode, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_lock)
+    storage = JsonlSessionStorage(path)
+    entries, position = storage.read_snapshot()
+    assert [entry.id for entry in entries] == ["archived"]
+    assert remnant.exists()
+
+    entry = SessionInfoEntry(id="must-not-write")
+    with pytest.raises(OSError) as append_error:
+        storage.append_sync([entry])
+    assert append_error.value.errno == lock_errno
+    with pytest.raises(OSError) as async_append_error:
+        asyncio.run(storage.append(entry))
+    assert async_append_error.value.errno == lock_errno
+    with pytest.raises(OSError) as replace_error:
+        storage.replace_snapshot([entry], position=position, assets_dir=tmp_path)
+    assert replace_error.value.errno == lock_errno
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_sidecar_io_error_does_not_fall_back_to_unlocked_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "archive.jsonl"
+    path.write_text(entry_to_json_line(SessionInfoEntry(id="archived")) + "\n", encoding="utf-8")
+    storage = JsonlSessionStorage(path)
+    open_file = os.open
+
+    def fail_lock(file, flags, mode=0o777, **kwargs):
+        if file == storage.lock_path:
+            raise OSError(errno.EIO, "sidecar I/O error")
+        return open_file(file, flags, mode, **kwargs)
+
+    monkeypatch.setattr(os, "open", fail_lock)
+    with pytest.raises(OSError, match="sidecar I/O error"):
+        storage.read_snapshot()
+
+
 # ============================================================================
 # 5. 碎片自愈自清理 (_remove_incomplete_temp)
 # ============================================================================
@@ -328,6 +424,30 @@ async def test_jsonl_storage_removes_temp_on_append(tmp_path: Path) -> None:
 
     await storage.append(MessageEntry(id="m1", parent_id="i1", message=Message(role="user", content="hi")))
     assert not tmp_file.exists()
+
+
+def test_temp_cleanup_preserves_longer_session_names(tmp_path: Path) -> None:
+    remnant = tmp_path / ".a.jsonl.a1b2.tmp"
+    other_snapshot = tmp_path / ".a.jsonl.b.jsonl.abc123.tmp"
+    remnant.touch()
+    other_snapshot.touch()
+
+    JsonlSessionStorage(tmp_path / "a.jsonl").read_snapshot()
+
+    assert not remnant.exists()
+    assert other_snapshot.exists()
+
+
+def test_temp_cleanup_matches_session_name_literally(tmp_path: Path) -> None:
+    remnant = tmp_path / ".archive[1].jsonl.a_12.tmp"
+    other_snapshot = tmp_path / ".archive1.jsonl.ab12.tmp"
+    remnant.touch()
+    other_snapshot.touch()
+
+    JsonlSessionStorage(tmp_path / "archive[1].jsonl").read_snapshot()
+
+    assert not remnant.exists()
+    assert other_snapshot.exists()
 
 
 # ============================================================================
@@ -381,8 +501,6 @@ async def test_jsonl_storage_rejects_corrupted_middle_line(tmp_path: Path) -> No
 
 def _mp_worker(path_str: str, worker_id: int, count: int) -> None:
     """多进程工作子进程，使用 asyncio 运行 append 操作。"""
-    import asyncio
-
     async def _run() -> None:
         store = JsonlSessionStorage(Path(path_str))
         for i in range(count):
@@ -404,8 +522,6 @@ def test_cross_process_locking_concurrency(tmp_path: Path) -> None:
     # 先写入根 SessionInfoEntry
     storage = JsonlSessionStorage(session_file)
     assert storage.lock_path == lock_file
-
-    import asyncio
 
     asyncio.run(storage.append(SessionInfoEntry(id="root", cwd=".")))
 
@@ -429,6 +545,58 @@ def test_cross_process_locking_concurrency(tmp_path: Path) -> None:
     for i in range(5):
         assert f"w1_{i}" in ids
         assert f"w2_{i}" in ids
+
+
+@pytest.mark.anyio
+async def test_symlink_and_target_share_the_append_lock(tmp_path: Path) -> None:
+    path = tmp_path / "session.jsonl"
+    path.touch()
+    alias = tmp_path / "symlink.jsonl"
+    try:
+        alias.symlink_to(path)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+    direct = JsonlSessionStorage(path)
+    linked = JsonlSessionStorage(alias)
+    assert direct.lock_path == linked.lock_path
+    await asyncio.gather(
+        direct.append(SessionInfoEntry(id="direct")),
+        linked.append(SessionInfoEntry(id="linked")),
+    )
+    assert sorted(entry.id for entry in await direct.read_all()) == ["direct", "linked"]
+
+
+def test_cancelled_append_waiting_for_file_lock_never_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "session.jsonl"
+    holder = JsonlSessionStorage(path)
+    waiting = JsonlSessionStorage(path)
+    lock_file = storage_module._lock_file
+
+    async def cancel_while_contended() -> None:
+        loop = asyncio.get_running_loop()
+        contended = asyncio.Event()
+
+        def report_contention(fd: int) -> None:
+            try:
+                lock_file(fd)
+            except OSError:
+                loop.call_soon_threadsafe(contended.set)
+                raise
+
+        monkeypatch.setattr(storage_module, "_lock_file", report_contention)
+        with holder._process_lock():
+            append = asyncio.create_task(waiting.append(SessionInfoEntry(id="cancelled")))
+            await asyncio.wait_for(contended.wait(), timeout=5)
+            append.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await append
+
+    # asyncio.run waits for any executor workers before returning.
+    asyncio.run(cancel_while_contended())
+    assert not path.exists()
+    waiting.append_sync([SessionInfoEntry(id="after-cancellation")])
+    assert [entry.id for entry in waiting.read_snapshot()[0]] == ["after-cancellation"]
 
 
 # ============================================================================

@@ -168,6 +168,7 @@ async def test_branch_session_tree(tmp_path: Path) -> None:
     m1 = session.add_message("user", "Hello")
     m2 = session.add_message("assistant", "World")
     session.save()
+    original_log = session.path.read_bytes()
 
     # Branch back to m1 (user message -> new leaf is parent of m1, i.e. None / root)
     new_leaf, editor_text, summary, messages = await branch_session_tree(
@@ -178,6 +179,10 @@ async def test_branch_session_tree(tmp_path: Path) -> None:
     assert new_leaf is None
     assert editor_text == "Hello"
     assert len(messages) == 0
+    assert session.path.read_bytes().startswith(original_log)
+    restored = Session.load(session.path)
+    assert restored.tree.current_id is None
+    assert set(restored.tree.entries) == {m1.id, m2.id}
 
     # Branch back to m2 (assistant message -> new leaf is m2)
     new_leaf2, editor_text2, summary2, messages2 = await branch_session_tree(
@@ -188,3 +193,19 @@ async def test_branch_session_tree(tmp_path: Path) -> None:
     assert new_leaf2 == m2.id
     assert editor_text2 == ""
     assert len(messages2) == 2
+
+
+def test_clone_legacy_selected_path_with_leaf_record(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.jsonl"
+    path.write_text(
+        '{"type":"session_info","id":"legacy","metadata":{"current_id":"reply"}}\n'
+        '{"type":"message","id":"root","message":{"role":"user","content":"question"}}\n'
+        '{"type":"leaf","id":"pointer","leafId":"root","parentId":"root"}\n'
+        '{"type":"message","id":"reply","parentId":"pointer","message":{"role":"assistant","content":"answer"}}\n',
+        encoding="utf-8",
+    )
+    session = Session.load(path)
+    paths = AgentPaths(home=tmp_path / "home")
+    _, _, persisted_clone = clone_session_tree(session, paths, tmp_path)
+
+    assert [m.content for m in Session.load(persisted_clone).get_current_path_messages()] == ["question", "answer"]

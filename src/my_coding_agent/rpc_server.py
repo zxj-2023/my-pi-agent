@@ -214,8 +214,7 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
             target_session = Session(path=session_file, cwd=str(workspace_path))
             target_session.id = session_id
 
-        if bool(params.get("no_session", False)):
-            target_session.save = lambda: None  # type: ignore[method-assign]
+        target_session.persistence_enabled = not bool(params.get("no_session", False))
 
         gate = PermissionGate(mode=mode) if mode else None
         skill_dirs = get_all_skill_dirs(workspace_path, paths)

@@ -1,5 +1,6 @@
 from pathlib import Path
 import pytest
+from my_agent_core.session import Session
 from my_coding_agent.rpc_server import RpcServer
 from my_agent_llm.models import Response, StreamChunk
 
@@ -287,6 +288,35 @@ async def test_session_deferred_disk_write(tmp_path: Path, monkeypatch):
 
     # 工作区根目录下也绝对零污染
     assert list(workspace.glob("*.jsonl")) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("resume", [False, True])
+async def test_no_session_keeps_prompts_out_of_storage(tmp_path: Path, monkeypatch, resume):
+    monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
+    params = {"workspace": str(tmp_path), "no_session": True}
+    if resume:
+        saved = Session(path=tmp_path / "saved.jsonl", cwd=str(tmp_path))
+        saved.add_message("user", "public question")
+        saved.add_message("assistant", "public answer")
+        previous_log = saved.path.read_bytes()
+        params["resume"] = str(saved.path)
+
+    server = RpcServer(llm=FakeLLM())
+    initialized = await server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params})
+    assert initialized["result"]["status"] == "ok"
+    await server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "prompt", "params": {"text": "private question"}})
+    assert server.agent is not None
+    session = server.agent.session
+    assert [m.content for m in session.get_current_path_messages()][-2:] == ["private question", "ok"]
+    if resume:
+        assert session.path.read_bytes() == previous_log
+    else:
+        assert not session.path.exists()
+
+    await server.handle_request({"jsonrpc": "2.0", "id": 3, "method": "session_new", "params": {}})
+    await server.handle_request({"jsonrpc": "2.0", "id": 4, "method": "prompt", "params": {"text": "new question"}})
+    assert not server.agent.session.path.exists()
 
 
 @pytest.mark.anyio

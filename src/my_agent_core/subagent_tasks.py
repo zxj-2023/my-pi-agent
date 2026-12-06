@@ -139,6 +139,7 @@ class SubagentTaskManager:
         child_session = Session(
             path=parent_dir / "subagents" / f"agent-{task_id}.jsonl",
             cwd=self._parent.session.cwd,
+            persistence_enabled=self._parent.session.persistence_enabled,
             metadata={
                 "agent_type": subagent_type,
                 "parent_session_id": self._parent.session.id,

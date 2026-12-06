@@ -8,11 +8,12 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 from pydantic import TypeAdapter
 
-from .entries import MessageEntry, SessionEntry
+from .entries import LeafEntry, MessageEntry, SessionEntry, SessionHeaderEntry, SessionInfoEntry
 
 
 class SessionJsonlError(ValueError):
@@ -20,6 +21,26 @@ class SessionJsonlError(ValueError):
 
 
 _ENTRY_ADAPTER: TypeAdapter[SessionEntry] = TypeAdapter(SessionEntry)
+_SNAPSHOT_SIZE = "_snapshot_size"
+_APPEND_BOUNDARY = "_append_only"
+_COMPACTION_FLOOR = "compaction_floor"
+
+
+def _journal_layout(
+    header: SessionHeaderEntry | SessionInfoEntry, records: Sequence[SessionEntry]
+) -> tuple[int, int]:
+    """返回快照记录数与第一条增量记录的位置。"""
+    if isinstance(header, SessionInfoEntry) and _SNAPSHOT_SIZE in header.metadata:
+        size = header.metadata[_SNAPSHOT_SIZE]
+        if type(size) is not int or not 0 <= size <= len(records):
+            raise SessionJsonlError("Invalid session snapshot size")
+        return size, size
+
+    # 旧快照的首行包含活动叶指针。迁移标记将旧记录与后续增量分开。
+    for index, entry in enumerate(records):
+        if isinstance(entry, SessionInfoEntry) and entry.metadata.get(_APPEND_BOUNDARY) == header.id:
+            return index, index + 1
+    return len(records), len(records)
 
 
 def entry_to_json_line(entry: SessionEntry, assets_dir: Path | None = None) -> str:
@@ -56,7 +77,9 @@ def entry_to_json_line(entry: SessionEntry, assets_dir: Path | None = None) -> s
                 entry = entry.model_copy(
                     update={"message": entry.message.model_copy(update={"content": new_content})}
                 )
-        return entry.model_dump_json(by_alias=True, exclude_none=True)
+        # 空活动分支是显式的 leafId=null，缺少该字段的日志行仍视为损坏。
+        empty_leaf = isinstance(entry, LeafEntry) and entry.leaf_id is None
+        return entry.model_dump_json(by_alias=True, exclude_none=not empty_leaf)
     except Exception as exc:
         raise SessionJsonlError(f"Failed to serialize entry to JSON line: {exc}") from exc
 
