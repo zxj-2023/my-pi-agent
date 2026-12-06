@@ -806,3 +806,58 @@ async def test_loop_continuation_on_length_truncation_without_tools():
     assert len(agent_ends) == 1
     assert agent_ends[0].iterations == 2  # 自动触发续写，进入第二轮！
     assert agent_ends[0].final_text == "Finally done with implementation."
+    assert agent_ends[0].stop_reason == "end_turn"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("intervention", "next_finish_reason", "expected_stop_reason", "expected_text"),
+    [
+        pytest.param(None, None, "length", "Fourth fragment", id="exhausted"),
+        pytest.param("steering", "end_turn", "end_turn", "Revised answer", id="steering-succeeds"),
+        pytest.param("follow_up", "end_turn", "end_turn", "Revised answer", id="follow-up-succeeds"),
+        pytest.param("steering", "length", "length", "Revised answer", id="steering-keeps-budget"),
+        pytest.param("follow_up", "length", "length", "Revised answer", id="follow-up-keeps-budget"),
+        pytest.param("cancel", None, "cancelled", "Fourth fragment", id="cancelled"),
+    ],
+)
+async def test_loop_at_length_continuation_limit(intervention, next_finish_reason, expected_stop_reason, expected_text):
+    responses = [
+        _response(content=fragment, finish_reason="length")
+        for fragment in ("First fragment", "Second fragment", "Third fragment", "Fourth fragment")
+    ]
+    if next_finish_reason is not None:
+        responses.append(_response(content="Revised answer", finish_reason=next_finish_reason))
+
+    llm = FakeLLM(responses)
+    token = CancellationToken()
+    queued_messages: list[Message] = []
+
+    def drain_queue() -> list[Message]:
+        pending = queued_messages.copy()
+        queued_messages.clear()
+        return pending
+
+    agent_ends = []
+    async for event in run_agent_loop(
+        llm=llm,
+        messages=[],
+        prompts=[Message(role="user", content="Write a long answer")],
+        signal=token,
+        get_steering_messages=drain_queue if intervention == "steering" else None,
+        get_follow_up_messages=drain_queue if intervention == "follow_up" else None,
+    ):
+        if isinstance(event, TurnEnd) and len(llm.calls) == 4:
+            if intervention == "cancel":
+                token.cancel()
+            elif next_finish_reason is not None:
+                queued_messages.append(Message(role="user", content="Answer briefly"))
+        elif isinstance(event, AgentEnd):
+            agent_ends.append(event)
+
+    assert len(agent_ends) == 1
+    assert len(llm.calls) == agent_ends[0].iterations == len(responses)
+    assert agent_ends[0].final_text == expected_text
+    assert agent_ends[0].stop_reason == expected_stop_reason
+    if next_finish_reason is not None:
+        assert llm.calls[4]["messages"][-1].text_content == "Answer briefly"

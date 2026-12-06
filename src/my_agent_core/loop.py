@@ -576,6 +576,7 @@ async def run_agent_loop(
 
     iteration = 0
     final_text: str | None = None
+    final_stop_reason = "end_turn"
     pending_messages: list[Message] = []
     length_continuations = 0
     MAX_LENGTH_CONTINUATIONS = 3
@@ -717,6 +718,7 @@ async def run_agent_loop(
                 if terminating_obs:
                     has_more_tools = False
                     final_text = assistant.text_content or terminating_obs[-1]
+                    final_stop_reason = "end_turn"
                 else:
                     has_more_tools = True
             elif is_truncated and length_continuations < MAX_LENGTH_CONTINUATIONS:
@@ -735,6 +737,7 @@ async def run_agent_loop(
             else:
                 has_more_tools = False
                 final_text = assistant.text_content
+                final_stop_reason = "length" if is_truncated else "end_turn"
 
             # 严密闭合当前轮次
             yield TurnEnd(message=assistant, tool_results=tool_results)
@@ -766,5 +769,5 @@ async def run_agent_loop(
         messages=list(messages),
         final_text=final_text,
         iterations=iteration,
-        stop_reason="end_turn",
+        stop_reason=final_stop_reason,
     )
