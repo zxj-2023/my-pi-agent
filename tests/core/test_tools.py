@@ -6,7 +6,9 @@
 from typing import Literal
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, RootModel, computed_field, field_serializer, model_serializer
+from pydantic.fields import ComputedFieldInfo, FieldInfo
+from pydantic.version import VERSION
 
 from my_agent_core.tools import Tool, ToolResult, tool
 
@@ -39,7 +41,7 @@ async def test_tool_async_and_sync_functions():
     assert res2.data == 20
 
 
-# ---------- 执行期：嵌套模型参数 ----------
+# ---------- 执行期：Pydantic 参数 ----------
 
 
 @pytest.mark.anyio
@@ -99,6 +101,205 @@ async def test_tool_list_of_models_preserves_instances():
     )
     assert result.ok is True
     assert result.data == "2 edits"
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(
+    tuple(map(int, VERSION.split(".")[:2])) < (2, 10),
+    reason="Pydantic <2.10 reserves the model_ namespace by default",
+)
+@pytest.mark.filterwarnings('ignore:Field name "model_extra".*:UserWarning')
+async def test_tool_field_can_shadow_inherited_model_property():
+    @tool
+    def read_extra(model_extra: str) -> str:
+        return model_extra
+
+    result = await read_extra.execute({"model_extra": "value"})
+    assert result.ok, result.error
+    assert result.data == "value"
+
+
+@pytest.mark.anyio
+async def test_tool_omits_field_deleted_after_validation():
+    class Params(BaseModel):
+        count: int = 0
+
+        def model_post_init(self, context):
+            del self.count
+
+    @tool(params_model=Params)
+    def read_count(count: int = 10) -> int:
+        return count
+
+    result = await read_count.execute({})
+    assert result.ok, result.error
+    assert result.data == 10
+
+
+@pytest.mark.anyio
+async def test_tool_expands_validated_root_mapping_into_kwargs():
+    def add(apples: int, pears: int) -> int:
+        return apples + pears
+
+    handler = Tool(add, params_model=RootModel[dict[str, int]])
+    result = await handler.execute({"apples": "2", "pears": 3})
+    assert result.ok, result.error
+    assert result.data == 5
+
+
+@pytest.mark.anyio
+async def test_tool_preserves_models_in_validated_root_mapping():
+    class Item(BaseModel):
+        count: int
+
+    class Params(RootModel[dict[str, Item]]):
+        @field_serializer("root")
+        def serialize_root(self, value):
+            raise AssertionError("tool invocation must use the validated root")
+
+    @tool(params_model=Params)
+    def read_count(item: Item) -> int:
+        return item.count
+
+    result = await read_count.execute({"item": {"count": "7"}})
+    assert result.ok, result.error
+    assert result.data == 7
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif("serialize_by_alias" not in ConfigDict.__annotations__, reason="requires serialize_by_alias")
+async def test_tool_uses_configured_serialization_alias():
+    class Params(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        count: int = Field(validation_alias="input_count", serialization_alias="max_results")
+
+    @tool(params_model=Params)
+    def read_count(max_results: int) -> int:
+        return max_results
+
+    result = await read_count.execute({"input_count": "7"})
+    assert result.ok, result.error
+    assert result.data == 7
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not hasattr(FieldInfo, "exclude_if"), reason="requires Field(exclude_if=...)")
+@pytest.mark.parametrize(("count", "expected"), [("0", 10), ("2", 2)])
+async def test_tool_applies_conditional_exclusion_to_validated_value(count, expected):
+    class Params(BaseModel):
+        count: int = Field(exclude_if=lambda value: value == 0)
+
+    @tool(params_model=Params)
+    def read_count(count: int = 10) -> int:
+        return count
+
+    result = await read_count.execute({"count": count})
+    assert result.ok, result.error
+    assert result.data == expected
+
+
+@pytest.mark.anyio
+async def test_tool_includes_computed_fields_and_omits_excluded_fields():
+    class Params(BaseModel):
+        count: int = Field(exclude=True)
+
+        @computed_field
+        @property
+        def total(self) -> int:
+            return self.count * 2
+
+    @tool(params_model=Params)
+    def read_total(total: int) -> int:
+        return total
+
+    result = await read_total.execute({"count": "3"})
+    assert result.ok, result.error
+    assert result.data == 6
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not hasattr(ComputedFieldInfo, "exclude_if"), reason="requires computed_field(exclude_if=...)")
+@pytest.mark.parametrize(("count", "expected"), [(0, 10), (2, 4)])
+async def test_tool_honors_computed_field_alias_and_exclusion(count, expected):
+    class Params(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        count: int = Field(exclude=True)
+
+        @computed_field(alias="total", exclude_if=lambda value: value == 0)
+        @property
+        def doubled(self) -> int:
+            return self.count * 2
+
+    @tool(params_model=Params)
+    def read_total(total: int = 10) -> int:
+        return total
+
+    result = await read_total.execute({"count": count})
+    assert result.ok, result.error
+    assert result.data == expected
+
+
+@pytest.mark.anyio
+async def test_tool_preserves_models_in_mappings_and_extras_with_context():
+    class Item(BaseModel):
+        count: int
+
+    class Params(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        items: dict[str, tuple[Item, ...]]
+
+    @tool(params_model=Params)
+    async def run(items, *, signal, on_update, tool_call_id, **extras):
+        on_update(tool_call_id)
+        return items["batch"][0], extras["extra"][0], signal
+
+    signal = object()
+    extra_item = Item(count=5)
+    updates = []
+    result = await run.execute(
+        {
+            "items": {"batch": [{"count": "3"}]},
+            "extra": [extra_item],
+            "signal": "input",
+            "on_update": "input",
+            "tool_call_id": "input",
+        },
+        signal=signal,
+        on_update=updates.append,
+        tool_call_id="framework-id",
+    )
+    assert result.ok, result.error
+    assert isinstance(result.data[0], Item) and result.data[0].count == 3
+    assert result.data[1] is extra_item
+    assert result.data[2] is signal
+    assert updates == ["framework-id"]
+
+
+@pytest.mark.anyio
+async def test_tool_skips_value_serializers_for_validated_arguments():
+    serializer_calls: list[str] = []
+
+    class Params(BaseModel):
+        count: int
+
+        @field_serializer("count")
+        def serialize_count(self, value: int) -> str:
+            serializer_calls.append("field")
+            return f"{value} items"
+
+        @model_serializer(mode="wrap")
+        def serialize_model(self, handler):
+            serializer_calls.append("model")
+            return {"count": handler(self)["count"], "serialized": True}
+
+    @tool(params_model=Params)
+    def read_count(count: int) -> int:
+        return count
+
+    result = await read_count.execute({"count": "7"})
+    assert result.ok, result.error
+    assert result.data == 7
+    assert serializer_calls == []
 
 
 # ---------- 装饰期：schema 生成（规格 §7 #1–#8） ----------
@@ -466,4 +667,3 @@ def test_truncate_tool_output_lines():
     res = truncate_tool_output(lines, max_lines=2000)
     assert "[Output truncated" in res
     assert len(res.splitlines()) <= 2005  # 2000 lines + notice
-
