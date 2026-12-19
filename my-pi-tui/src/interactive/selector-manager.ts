@@ -352,6 +352,9 @@ export function openTreeSelector(mode: InteractiveMode): void {
           if (branchRes?.editor_text) {
             mode.defaultEditor.setMessageContent(branchRes.editor_text);
           }
+          if (branchRes?.branch_summary) {
+            mode.appendSystemNotice("✓ 已为放弃的旧分支生成摘要并注入新分支上下文");
+          }
           mode.appendSystemNotice(`✓ 已切换至分支节点: ${node.id}`);
         } catch (err: any) {
           mode.appendErrorMessage(

@@ -121,6 +121,33 @@ SUMMARIZATION_PROMPT_TEMPLATE = (
 
 SUMMARY_MESSAGE_PREFIX = "[Context summary — earlier conversation compacted]\n\n"
 
+# ── 分支摘要模板（对标 Pi BRANCH_SUMMARY_PROMPT：与 Compaction 同管道、但只有 5 个 section，无 Critical Context）──
+BRANCH_SUMMARY_PROMPT_TEMPLATE = (
+    "Summarize this abandoned conversation branch so work can continue on another branch "
+    "without losing essential state.\n"
+    "Preserve: 1. Goal, 2. Constraints & preferences, "
+    "3. Progress (Done / In Progress / Blocked), 4. Key decisions, 5. Next steps.\n\n"
+    "First reason through the conversation inside <analysis> tags. "
+    "Then output the final summary inside <summary> tags, formatted as:\n"
+    "## Goal\n"
+    "## Constraints & Preferences\n"
+    "## Progress\n"
+    "### Done\n"
+    "### In Progress\n"
+    "### Blocked\n"
+    "## Key Decisions\n"
+    "## Next Steps\n\n"
+    "Conversation:\n{conversation}"
+)
+
+
+def extract_summary_text(content: str) -> str:
+    """剥离 <analysis>，只留 <summary> 内容（摘要器输出提取，Compaction 与分支摘要共用）。"""
+    m = re.search(r"<summary>(.*?)</summary>", content, re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    return re.sub(r"<analysis>.*?</analysis>", "", content, flags=re.DOTALL).strip()
+
 
 def extract_file_operations(
     messages: list[Message], previous_summary: str | None = None
@@ -252,6 +279,10 @@ def _serialize_messages(messages: list[Message]) -> str:
         else:
             lines.append(f"{m.role}: {content}")
     return "\n".join(lines)
+
+
+# 公开别名：供分支摘要（branch summary）复用同一序列化管道
+serialize_messages = _serialize_messages
 
 
 class ContextManager:
@@ -492,10 +523,7 @@ class ContextManager:
 
         无 <summary> 标签 → 去掉 <analysis> 块后原样返回（容错，模型没按格式输出）。
         """
-        m = re.search(r"<summary>(.*?)</summary>", content, re.DOTALL)
-        if m:
-            return m.group(1).strip()
-        return re.sub(r"<analysis>.*?</analysis>", "", content, flags=re.DOTALL).strip()
+        return extract_summary_text(content)
 
 
 class ContextSessionBridge:

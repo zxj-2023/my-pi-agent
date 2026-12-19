@@ -49,16 +49,28 @@ async def test_ordered_content_session_views_and_fork(tmp_path: Path, image_only
     assert Session.load(clone_path).get_full_history_messages()[0].content == content
     assert cloned.get_full_history_messages()[0].content == content
     summary_prompts = []
+    summary_kwargs = []
 
     class SummaryLLM:
-        async def achat(self, messages):
-            summary_prompts.append(messages[0].content)
-            return Response(content="summary", model="fake")
+        async def achat(self, messages, **kwargs):
+            summary_prompts.append(messages[-1].content)
+            summary_kwargs.append(kwargs)
+            return Response(content="<analysis>thinking</analysis><summary>summary</summary>", model="fake")
 
-    _, editor_content, summary, _ = await branch_session_tree(session, user.id, summarize=True, llm=SummaryLLM())
+    _, editor_content, summary, messages = await branch_session_tree(
+        session, user.id, summarize=True, llm=SummaryLLM()
+    )
     assert editor_content == content
     assert summary == "summary"
     assert "aGVsbG8=" not in summary_prompts[0]
+    assert "## Goal" in summary_prompts[0]
+    assert "## Next Steps" in summary_prompts[0]
+    assert "## Critical Context" not in summary_prompts[0]
+    assert summary_kwargs[0].get("max_tokens") == 2048
+    assert any(
+        m.role == "user" and (m.metadata or {}).get("type") == "branch_summary"
+        for m in messages
+    ), "branch summary 必须进入新分支的上下文消息"
 
 
 def test_compute_session_usage_non_empty(tmp_path: Path) -> None:

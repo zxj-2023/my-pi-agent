@@ -127,8 +127,8 @@ def test_fold_model_change_preserves_provider_when_unspecified() -> None:
     assert state.provider == "openai"
 
 
-def test_fold_ignores_non_state_entries_gracefully() -> None:
-    """CustomEntry 和 BranchSummaryEntry 不污染对话消息与状态字段，但能正常作为路径节点折叠。"""
+def test_fold_projects_branch_summary_and_ignores_custom_entry() -> None:
+    """CustomEntry 被忽略；BranchSummaryEntry 投影为带 <summary> 包装的 user 消息（对标 Pi branch summary）。"""
     e0 = SessionInfoEntry(id="info")
     e1 = MessageEntry(
         id="m1",
@@ -149,8 +149,12 @@ def test_fold_ignores_non_state_entries_gracefully() -> None:
     )
 
     state = SessionState.from_entries([e0, e1, e2, e3])
-    assert len(state.messages) == 1
+    assert len(state.messages) == 2
     assert state.messages[0].content == "ping"
+    assert state.messages[1].role == "user"
+    assert "Explored branch A" in state.messages[1].content
+    assert "<summary>" in state.messages[1].content
+    assert (state.messages[1].metadata or {}).get("type") == "branch_summary"
     assert state.active_leaf_id == "bs1"
 
 

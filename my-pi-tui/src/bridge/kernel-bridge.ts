@@ -159,6 +159,7 @@ export class KernelBridge {
     return this.call<RpcResponseData>("session_branch", {
       target_id: nodeId,
       node_id: nodeId,
+      summarize: true,
     });
   }
 
