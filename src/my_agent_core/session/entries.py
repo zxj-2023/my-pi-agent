@@ -170,6 +170,35 @@ SessionEntry = Annotated[
     Field(discriminator="type"),
 ]
 
+# ── 分支摘要的上下文注入包装（对标 Pi 分支摘要 vs 主线历史的语义区分）──
+BRANCH_SUMMARY_PREFIX = (
+    "The following is a summary of a branch that this conversation came back from:\n\n"
+    "<summary>\n"
+    "The user explored a different conversation branch before returning here.\n"
+    "Summary of that exploration:\n\n"
+)
+
+
+def entry_to_message(entry: SessionEntry) -> Message | None:
+    """将路径条目投影为 LLM 可读消息；非对话条目或空摘要返回 None。
+
+    对标 Pi 的 buildSessionContext：MessageEntry 原样透出，BranchSummaryEntry 包装为
+    带 <summary> 标签的 user 消息注入新分支上下文（绝不注入 system prompt，以免破坏前缀缓存）。
+    """
+    if isinstance(entry, MessageEntry):
+        return entry.message
+    if isinstance(entry, BranchSummaryEntry):
+        summary = entry.summary.strip()
+        if not summary:
+            return None
+        return Message(
+            role="user",
+            content=f"{BRANCH_SUMMARY_PREFIX}{summary}\n</summary>",
+            metadata={"type": "branch_summary", "entry_id": entry.id, **entry.details},
+        )
+    return None
+
+
 __all__ = [
     "BaseSessionEntry",
     "SessionInfoEntry",
@@ -185,4 +214,6 @@ __all__ = [
     "CustomMessageEntry",
     "CodemodeStoreEntry",
     "SessionEntry",
+    "entry_to_message",
+    "BRANCH_SUMMARY_PREFIX",
 ]

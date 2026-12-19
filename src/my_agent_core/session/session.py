@@ -24,6 +24,7 @@ from .entries import (
     SessionEntry,
     SessionHeaderEntry,
     SessionInfoEntry,
+    entry_to_message,
 )
 from .jsonl import _APPEND_BOUNDARY, _COMPACTION_FLOOR, _SNAPSHOT_SIZE, _journal_layout, entry_from_json_line
 from .storage import JsonlSessionStorage, _LogPosition
@@ -228,11 +229,15 @@ class Session:
         return self.tree.get_current_path()
 
     def get_current_path_messages(self, hydrate_images: bool = True) -> list[Message]:
-        """当前路径上的纯对话消息列表（自动排除非 MessageEntry 节点）。
+        """当前路径上的对话消息列表（MessageEntry 原样透出，BranchSummaryEntry 投影为摘要消息）。
 
         hydrate_images=True 时自动从会话资产目录水合图片 Base64 数据，确保送给 LLM Provider 时具备完整视觉内容。
         """
-        raw_msgs = [e.message for e in self.tree.get_current_path() if isinstance(e, MessageEntry)]
+        raw_msgs: list[Message] = []
+        for entry in self.tree.get_current_path():
+            msg = entry_to_message(entry)
+            if msg is not None:
+                raw_msgs.append(msg)
         if not hydrate_images:
             return raw_msgs
         return [self._hydrate_message_images(m) for m in raw_msgs]

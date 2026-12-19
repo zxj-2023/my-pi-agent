@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from my_agent_llm.models import Message
 
 from .entries import (
+    BranchSummaryEntry,
     CompactionEntry,
     LabelEntry,
     LeafEntry,
@@ -22,6 +23,7 @@ from .entries import (
     SessionHeaderEntry,
     SessionInfoEntry,
     ThinkingLevelChangeEntry,
+    entry_to_message,
 )
 from .jsonl import _COMPACTION_FLOOR, _SNAPSHOT_SIZE, _journal_layout
 from .tree import path_to_entry
@@ -125,6 +127,10 @@ class SessionState:
                 items.append((entry.id, entry.message))
             elif isinstance(entry, CompactionEntry):
                 items = _apply_compaction(items, entry)
+            elif isinstance(entry, BranchSummaryEntry):
+                branch_msg = entry_to_message(entry)
+                if branch_msg is not None:
+                    items.append((entry.id, branch_msg))
             elif isinstance(entry, ModelChangeEntry):
                 model = entry.model
                 if entry.provider is not None:

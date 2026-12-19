@@ -55,6 +55,13 @@ export function renderSessionHistory(
       mode.chatContainer.addChild(compComponent);
       continue;
     }
+    if (msg.metadata?.type === "branch_summary") {
+      const summaryText =
+        typeof msg.content === "string" ? msg.content : String(msg.content ?? "");
+      mode.chatContainer.addChild(new Spacer(1));
+      mode.chatContainer.addChild(new Text(theme.fg("muted", summaryText), 1, 0));
+      continue;
+    }
     if (msg.role === "user") {
       const userText =
         typeof msg.content === "string"

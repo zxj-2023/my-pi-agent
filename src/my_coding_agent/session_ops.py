@@ -11,6 +11,15 @@ import os
 from pathlib import Path
 from typing import Any
 
+from my_agent_core.context import (
+    BRANCH_SUMMARY_PROMPT_TEMPLATE,
+    SUMMARIZATION_SYSTEM_PROMPT,
+    SUMMARY_MESSAGE_PREFIX,
+    extract_file_operations,
+    extract_summary_text,
+    format_file_operations,
+    serialize_messages,
+)
 from my_agent_core.session import Session, SessionInfoEntry
 from my_agent_core.session.entries import (
     BranchSummaryEntry,
@@ -20,6 +29,7 @@ from my_agent_core.session.entries import (
     MessageEntry,
     ModelChangeEntry,
     ThinkingLevelChangeEntry,
+    entry_to_message,
 )
 from my_agent_core.session.tree import lowest_common_ancestor
 from my_agent_core.tool_history import repair_tool_history
@@ -598,6 +608,43 @@ def clone_session_tree(
     return new_session, clone_title, new_session_file
 
 
+def _branch_summary_source_messages(entries: list[Any]) -> list[Message]:
+    """把被放弃分支的条目投影为摘要器输入消息（含 Compaction 折叠摘要）。"""
+    messages: list[Message] = []
+    for entry in entries:
+        msg = entry_to_message(entry)
+        if msg is not None:
+            messages.append(msg)
+        elif isinstance(entry, CompactionEntry):
+            messages.append(Message(role="user", content=f"{SUMMARY_MESSAGE_PREFIX}{entry.summary}"))
+    return messages
+
+
+async def _generate_branch_summary(llm: Any, messages: list[Message]) -> str | None:
+    """生成被放弃分支的摘要（与 Compaction 共享 system prompt / 序列化 / 提取管道）。
+
+    对标 Pi：输出上限 2048 tokens，只作辅助上下文；失败返回 None（不写假摘要、不注入）。
+    """
+    if not messages or llm is None or not hasattr(llm, "achat"):
+        return None
+    try:
+        resp = await llm.achat(
+            messages=[
+                Message(role="system", content=SUMMARIZATION_SYSTEM_PROMPT),
+                Message(
+                    role="user",
+                    content=BRANCH_SUMMARY_PROMPT_TEMPLATE.format(conversation=serialize_messages(messages)),
+                ),
+            ],
+            tools=[],
+            max_tokens=2048,
+        )
+    except Exception:
+        logger.warning("branch summary generation failed", exc_info=True)
+        return None
+    return extract_summary_text(getattr(resp, "content", "") or "") or None
+
+
 async def branch_session_tree(
     session: Session,
     target_id: str,
@@ -652,34 +699,24 @@ async def branch_session_tree(
 
         if abandoned_entries:
             lca = lowest_common_ancestor(session.tree.entries, old_leaf_id, new_leaf_id) if new_leaf_id else None
-            summary_prompt = (
-                "Please concisely summarize the key decisions, code changes, and exploration from this abandoned conversation branch in 1-2 sentences:\n"
-                + "\n".join(
-                    f"{getattr(e, 'role', 'entry')}: {e.message.text_content if isinstance(e, MessageEntry) else getattr(e, 'content', '')}"
-                    for e in abandoned_entries
-                    if hasattr(e, "content") or hasattr(e, "message")
+            abandoned_messages = _branch_summary_source_messages(abandoned_entries)
+            branch_summary_text = await _generate_branch_summary(llm, abandoned_messages)
+            if branch_summary_text:
+                read_files, modified_files = extract_file_operations(abandoned_messages)
+                file_ops_block = format_file_operations(read_files, modified_files)
+                if file_ops_block and "<read-files>" not in branch_summary_text and "<modified-files>" not in branch_summary_text:
+                    branch_summary_text = f"{branch_summary_text}\n\n{file_ops_block}"
+                summary_entry = BranchSummaryEntry(
+                    parent_id=new_leaf_id,
+                    summary=branch_summary_text,
+                    details={
+                        "abandoned_from": old_leaf_id,
+                        "abandoned_count": len(abandoned_entries),
+                        "lca": lca,
+                    },
                 )
-            )
-            try:
-                if llm is not None and hasattr(llm, "achat"):
-                    resp = await llm.achat([Message(role="user", content=summary_prompt)])
-                    branch_summary_text = getattr(resp, "content", "") or "Branch summary"
-                else:
-                    branch_summary_text = "Branch exploration summary"
-            except Exception:
-                branch_summary_text = "Branch exploration summary"
-
-            summary_entry = BranchSummaryEntry(
-                parent_id=new_leaf_id,
-                summary=branch_summary_text,
-                details={
-                    "abandoned_from": old_leaf_id,
-                    "abandoned_count": len(abandoned_entries),
-                    "lca": lca,
-                },
-            )
-            session.append_entry(summary_entry, attach_to_current=False)
-            new_leaf_id = summary_entry.id
+                session.append_entry(summary_entry, attach_to_current=False)
+                new_leaf_id = summary_entry.id
 
     if not (summarize and branch_summary_text):
         session.rewind(new_leaf_id)
